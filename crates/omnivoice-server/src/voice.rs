@@ -214,8 +214,13 @@ impl VoiceCatalog {
         language: Option<&str>,
     ) -> Result<&VoicePreset, ServerError> {
         if let Some(name) = name.filter(|name| !name.trim().is_empty()) {
-            return self.get(name).ok_or_else(|| {
-                ServerError::validation(format!("voice `{name}` is not configured"))
+            return self.get(name.trim()).ok_or_else(|| {
+                let known: Vec<_> = self.voices.keys().map(String::as_str).collect();
+                ServerError::validation(format!(
+                    "voice `{name}` is not configured; expected one of {}",
+                    known.join(", ")
+                ))
+                .with_param("voice")
             });
         }
         if let Some(language) = language.filter(|language| !language.trim().is_empty()) {

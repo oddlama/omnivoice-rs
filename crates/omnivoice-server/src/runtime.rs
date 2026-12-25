@@ -13,7 +13,7 @@ use omnivoice_infer::{
 };
 use tokio::sync::Semaphore;
 
-use crate::{args::ServerArgs, error::ServerError};
+use crate::{args::ServerArgs, error::ServerError, voice::VoiceCatalog};
 
 pub trait SpeechRuntime: Send + Sync {
     fn synthesize(
@@ -176,6 +176,7 @@ pub enum RuntimeStatus {
 pub struct AppState {
     runtime: Arc<RwLock<Option<Arc<dyn SpeechRuntime>>>>,
     status: Arc<RwLock<RuntimeStatus>>,
+    voices: Option<Arc<VoiceCatalog>>,
     pub config: Arc<ServerConfig>,
     pub limiter: Arc<Semaphore>,
 }
@@ -224,6 +225,7 @@ impl AppState {
         Self {
             runtime: Arc::new(RwLock::new(Some(runtime))),
             status: Arc::new(RwLock::new(RuntimeStatus::Ready)),
+            voices: None,
             config: Arc::new(config),
             limiter,
         }
@@ -234,9 +236,21 @@ impl AppState {
         Self {
             runtime: Arc::new(RwLock::new(None)),
             status: Arc::new(RwLock::new(RuntimeStatus::Starting)),
+            voices: None,
             config: Arc::new(config),
             limiter,
         }
+    }
+
+    /// Lets requests to the OpenAI endpoint name a preset of `voices` as their `voice`.
+    /// Without a catalog the endpoint accepts any name and leaves the voice to the model.
+    pub fn with_voices(mut self, voices: Arc<VoiceCatalog>) -> Self {
+        self.voices = Some(voices);
+        self
+    }
+
+    pub fn voices(&self) -> Option<&VoiceCatalog> {
+        self.voices.as_deref()
     }
 
     pub fn install_runtime<R>(&self, runtime: R)

@@ -24,7 +24,10 @@ use crate::{
     error::ServerError,
     openai::{SpeechRequest, SpeechResponseFormat, SpeechStreamFormat},
     runtime::AppState,
+    voice::{VoiceCatalog, VoicePreset},
 };
+
+const DEFAULT_SPEED: f32 = 1.0;
 
 pub struct ParsedSpeechRequest {
     pub generation_request: GenerationRequest,
@@ -38,7 +41,7 @@ struct SpeechRequestParts {
     input: String,
     voice: Option<Value>,
     instructions: Option<String>,
-    response_format: String,
+    response_format: Option<String>,
     speed: Option<f32>,
     stream_format: Option<String>,
     extra: HashMap<String, Value>,
@@ -85,33 +88,73 @@ pub async fn parse_http_speech_request(
             .map_err(|error| ServerError::validation(error.to_string()))?
     };
 
-    parse_speech_request(request, &state.config.served_model_id)
+    parse_speech_request(request, &state.config.served_model_id, state.voices())
 }
 
 fn parse_speech_request(
     request: SpeechRequestParts,
     served_model_id: &str,
+    voices: Option<&VoiceCatalog>,
 ) -> Result<ParsedSpeechRequest, ServerError> {
     validate_model_name(&request.model, served_model_id)?;
-    let _ = request.voice.as_ref();
-    let response_format = parse_response_format(&request.response_format)?;
-    let stream_format = parse_stream_format(request.stream_format.as_deref())?;
-    let speed = request.speed.unwrap_or(1.0);
+    let language = parse_optional_string(&request.extra, "language")?;
+    let instruct = parse_optional_string(&request.extra, "instruct")?.or_else(|| {
+        request
+            .instructions
+            .filter(|value| !value.trim().is_empty())
+    });
+    let ref_audio = match (request.ref_audio_override, request.extra.get("ref_audio")) {
+        (Some(uploaded), _) => Some(uploaded),
+        (None, Some(data_uri)) => Some(parse_data_uri_audio(data_uri)?),
+        (None, None) => None,
+    };
+
+    // Reference audio in the request is its speaker, whatever voice an OpenAI client names
+    // beside it.
+    let preset = match voices.filter(|_| ref_audio.is_none()) {
+        Some(voices) => select_preset(
+            voices,
+            request.voice.as_ref(),
+            language.as_deref(),
+            instruct.is_some(),
+        )?,
+        None => None,
+    };
+
+    let response_format = parse_response_format(
+        request
+            .response_format
+            .as_deref()
+            .or_else(|| preset?.response_format.as_deref())
+            .unwrap_or("wav"),
+    )?;
+    let stream_format = parse_stream_format(
+        request
+            .stream_format
+            .as_deref()
+            .or_else(|| preset?.stream_format.as_deref()),
+    )?;
+
+    // The preset first; every field the request sets itself then replaces the preset's.
+    let mut generation_request = match preset {
+        Some(preset) => preset.generation_request(request.input, None),
+        None => GenerationRequest::new_text_only(request.input),
+    };
+    set_generation_config_overrides(&request.extra, &mut generation_request.generation_config)?;
+    validate_generation_config(&generation_request.generation_config)?;
+
+    let speed = request
+        .speed
+        .or_else(|| preset?.speed)
+        .unwrap_or(DEFAULT_SPEED);
     if !speed.is_finite() || speed <= 0.0 {
         return Err(ServerError::validation(
             "speed must be finite and greater than zero",
         ));
     }
-
-    let mut generation_config = GenerationConfig::default();
-    set_generation_config_overrides(&request.extra, &mut generation_config)?;
-    validate_generation_config(&generation_config)?;
-
-    let mut generation_request = GenerationRequest::new_text_only(request.input);
-    generation_request.generation_config = generation_config;
     generation_request.speeds = vec![Some(speed)];
 
-    if let Some(language) = parse_optional_string(&request.extra, "language")? {
+    if let Some(language) = language {
         generation_request.languages = vec![Some(language)];
     }
     if let Some(duration) = parse_optional_f32(&request.extra, "duration")? {
@@ -128,22 +171,14 @@ fn parse_speech_request(
     if let Some(ref_text) = parse_optional_string(&request.extra, "ref_text")? {
         generation_request.ref_texts = vec![Some(ref_text)];
     }
-
-    let instruct = parse_optional_string(&request.extra, "instruct")?.or_else(|| {
-        request
-            .instructions
-            .filter(|value| !value.trim().is_empty())
-    });
     if let Some(instruct) = instruct {
         generation_request.instructs = vec![Some(instruct)];
     }
-
-    if let Some(ref_audio) = request.ref_audio_override {
+    if let Some(ref_audio) = ref_audio {
         generation_request.ref_audios = vec![Some(ref_audio)];
-    } else if let Some(ref_audio) = request.extra.get("ref_audio") {
-        generation_request.ref_audios = vec![Some(parse_data_uri_audio(ref_audio)?)];
     }
-    let seed_override = parse_optional_u64(&request.extra, "seed")?;
+    let seed_override = parse_optional_u64(&request.extra, "seed")?
+        .or_else(|| preset.and_then(|preset| preset.seed));
 
     Ok(ParsedSpeechRequest {
         generation_request,
@@ -151,6 +186,31 @@ fn parse_speech_request(
         stream_format,
         seed_override,
     })
+}
+
+/// The preset of `voices` a request without reference audio is spoken with: the one it names,
+/// which has to exist. Without a name it is the one for `language` or the default, unless the
+/// request designs a voice of its own.
+fn select_preset<'a>(
+    voices: &'a VoiceCatalog,
+    voice: Option<&Value>,
+    language: Option<&str>,
+    designs_voice: bool,
+) -> Result<Option<&'a VoicePreset>, ServerError> {
+    // OpenAI names built-in voices by a string and custom ones by an object with their id.
+    let name = match voice {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) => Some(name.as_str()),
+        Some(voice) => Some(voice.get("id").and_then(Value::as_str).ok_or_else(|| {
+            ServerError::validation("voice must be a string or an object with an `id`")
+                .with_param("voice")
+        })?),
+    }
+    .filter(|name| !name.trim().is_empty());
+    if name.is_none() && designs_voice {
+        return Ok(None);
+    }
+    voices.resolve(name, language).map(Some)
 }
 
 async fn parse_multipart_speech_request(
@@ -165,7 +225,7 @@ async fn parse_multipart_speech_request(
     let mut input = None;
     let mut voice = None;
     let mut instructions = None;
-    let mut response_format = "wav".to_string();
+    let mut response_format = None;
     let mut speed = None;
     let mut stream_format = None;
     let mut extra = HashMap::new();
@@ -209,7 +269,7 @@ async fn parse_multipart_speech_request(
                 voice = Some(parsed);
             }
             "instructions" => instructions = Some(read_multipart_text(field).await?),
-            "response_format" => response_format = read_multipart_text(field).await?,
+            "response_format" => response_format = Some(read_multipart_text(field).await?),
             "speed" => {
                 speed = Some(parse_multipart_f32(
                     "speed",

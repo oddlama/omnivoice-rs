@@ -26,7 +26,8 @@ pub struct ServerArgs {
     #[arg(long, requires = "wyoming_port")]
     pub wyoming_host: Option<String>,
 
-    #[arg(long, requires = "wyoming_port")]
+    /// TOML file with the voice presets of both endpoints.
+    #[arg(long)]
     pub voices_config: Option<PathBuf>,
 
     #[arg(long, default_value = "auto")]
@@ -191,10 +192,25 @@ mod tests {
             "omnivoice-server",
             "--api-key",
             "test-key",
+            "--wyoming-host",
+            "0.0.0.0",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn voices_can_be_configured_without_wyoming() {
+        let args = ServerArgs::try_parse_from([
+            "omnivoice-server",
+            "--api-key",
+            "test-key",
             "--voices-config",
             "voices.toml",
         ])
-        .is_err());
+        .unwrap();
+
+        assert_eq!(args.voices_config, Some(PathBuf::from("voices.toml")));
+        assert_eq!(args.wyoming_port, None);
     }
 
     #[test]
