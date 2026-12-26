@@ -221,11 +221,11 @@ curl http://127.0.0.1:8000/v1/audio/speech \
   -o hello.wav
 ```
 
-- `voice` is the preset's name, or an object with the name as its `id`, as OpenAI clients send for custom voices.
-- Fields the request sets itself (`speed`, `language`, `instruct`, `seed`, `num_step`, `response_format` ...) replace those of the preset.
+- `voice` is the preset's name, or an object with the name as its `id`, as OpenAI clients send for custom voices. Multipart names such as `123` and `null` are literal strings.
+- Fields the request sets itself (`speed`, `language`, `instruct`, `seed`, `num_step`, `response_format` ...) replace those of the preset. Changing `ref_text`, `preprocess_prompt`, or the `asr_model` used for automatic transcription rebuilds the clone prompt for that request only.
 - A name that is not configured is refused with HTTP 422. The error names the configured voices, and its `param` is `voice`.
-- A request without a `voice` uses the first preset that advertises its `language`, else `default_voice`.
-- A request that describes its own speaker uses no preset: one with `ref_audio`, whatever its `voice` says, and one with `instruct` but no `voice`.
+- A request without a `voice` uses the first preset that advertises its `language`, else `default_voice`. If the advertised tag (e.g. `de-DE`) isn't a model language, the preset's generation language (e.g. `de`) is retained.
+- A request that describes its own speaker uses no preset: one with `ref_audio`, whatever its `voice` says, or one with nonblank `instruct` (or `instructions`) but no `voice`.
 
 For the same speaker in every request, give the preset a `reference`. `instruct` alone describes a kind of voice, and each request may get another speaker that fits it.
 

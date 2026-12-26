@@ -15,6 +15,7 @@ use futures_util::{stream, StreamExt};
 use omnivoice_infer::{
     audio_input::load_audio_bytes,
     contracts::{DecodedAudio, GenerationConfig, GenerationRequest, ReferenceAudioInput},
+    frontend::resolve_language,
     GeneratedAudioResult,
 };
 use serde_json::{json, Value};
@@ -98,11 +99,11 @@ fn parse_speech_request(
 ) -> Result<ParsedSpeechRequest, ServerError> {
     validate_model_name(&request.model, served_model_id)?;
     let language = parse_optional_string(&request.extra, "language")?;
-    let instruct = parse_optional_string(&request.extra, "instruct")?.or_else(|| {
-        request
+    let instruct = parse_optional_string(&request.extra, "instruct")?
+        .filter(|value| !value.trim().is_empty())
+        .or(request
             .instructions
-            .filter(|value| !value.trim().is_empty())
-    });
+            .filter(|value| !value.trim().is_empty()));
     let ref_audio = match (request.ref_audio_override, request.extra.get("ref_audio")) {
         (Some(uploaded), _) => Some(uploaded),
         (None, Some(data_uri)) => Some(parse_data_uri_audio(data_uri)?),
@@ -137,7 +138,7 @@ fn parse_speech_request(
 
     // The preset first; every field the request sets itself then replaces the preset's.
     let mut generation_request = match preset {
-        Some(preset) => preset.generation_request(request.input, None),
+        Some(preset) => preset.request_without_reference(request.input),
         None => GenerationRequest::new_text_only(request.input),
     };
     set_generation_config_overrides(&request.extra, &mut generation_request.generation_config)?;
@@ -155,7 +156,12 @@ fn parse_speech_request(
     generation_request.speeds = vec![Some(speed)];
 
     if let Some(language) = language {
-        generation_request.languages = vec![Some(language)];
+        // An advertised tag like de-DE can select a voice without being a model language.
+        let advertised = preset
+            .is_some_and(|voice| voice.language.is_some() && voice.languages.contains(&language));
+        if !advertised || resolve_language(Some(&language)).is_some() {
+            generation_request.languages = vec![Some(language)];
+        }
     }
     if let Some(duration) = parse_optional_f32(&request.extra, "duration")? {
         if !duration.is_finite() || duration <= 0.0 {
@@ -168,14 +174,15 @@ fn parse_speech_request(
     if let Some(asr_model) = parse_optional_string(&request.extra, "asr_model")? {
         generation_request.asr_model = Some(asr_model);
     }
-    if let Some(ref_text) = parse_optional_string(&request.extra, "ref_text")? {
-        generation_request.ref_texts = vec![Some(ref_text)];
-    }
     if let Some(instruct) = instruct {
         generation_request.instructs = vec![Some(instruct)];
     }
-    if let Some(ref_audio) = ref_audio {
-        generation_request.ref_audios = vec![Some(ref_audio)];
+    let ref_text = parse_optional_string(&request.extra, "ref_text")?;
+    if let Some(preset) = preset {
+        preset.attach_reference(&mut generation_request, ref_text);
+    } else {
+        generation_request.ref_audios = vec![ref_audio];
+        generation_request.ref_texts = vec![ref_text];
     }
     let seed_override = parse_optional_u64(&request.extra, "seed")?
         .or_else(|| preset.and_then(|preset| preset.seed));
@@ -265,8 +272,11 @@ async fn parse_multipart_speech_request(
             "input" => input = Some(read_multipart_text(field).await?),
             "voice" => {
                 let raw = read_multipart_text(field).await?;
-                let parsed = serde_json::from_str::<Value>(&raw).unwrap_or(Value::String(raw));
-                voice = Some(parsed);
+                // Only custom voice objects are JSON. Names like "123" and "null" are literal.
+                voice = Some(match serde_json::from_str::<Value>(&raw) {
+                    Ok(object @ Value::Object(_)) => object,
+                    _ => Value::String(raw),
+                });
             }
             "instructions" => instructions = Some(read_multipart_text(field).await?),
             "response_format" => response_format = Some(read_multipart_text(field).await?),

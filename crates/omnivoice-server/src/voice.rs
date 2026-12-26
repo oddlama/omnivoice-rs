@@ -214,14 +214,17 @@ impl VoiceCatalog {
         language: Option<&str>,
     ) -> Result<&VoicePreset, ServerError> {
         if let Some(name) = name.filter(|name| !name.trim().is_empty()) {
-            return self.get(name.trim()).ok_or_else(|| {
-                let known: Vec<_> = self.voices.keys().map(String::as_str).collect();
-                ServerError::validation(format!(
-                    "voice `{name}` is not configured; expected one of {}",
-                    known.join(", ")
-                ))
-                .with_param("voice")
-            });
+            return self
+                .get(name)
+                .or_else(|| self.get(name.trim()))
+                .ok_or_else(|| {
+                    let known: Vec<_> = self.voices.keys().map(String::as_str).collect();
+                    ServerError::validation(format!(
+                        "voice `{name}` is not configured; expected one of {}",
+                        known.join(", ")
+                    ))
+                    .with_param("voice")
+                });
         }
         if let Some(language) = language.filter(|language| !language.trim().is_empty()) {
             if let Some(voice) = self
@@ -362,23 +365,43 @@ impl VoicePreset {
         text: impl Into<String>,
         requested_language: Option<&str>,
     ) -> GenerationRequest {
+        let mut request = self.request_without_reference(text);
+        if self.language.is_none() {
+            request.languages = vec![requested_language.map(ToOwned::to_owned)];
+        }
+        self.attach_reference(&mut request, None);
+        request
+    }
+
+    /// HTTP must apply request overrides before deciding whether the cached prompt is usable.
+    pub(crate) fn request_without_reference(&self, text: impl Into<String>) -> GenerationRequest {
         let mut request = GenerationRequest::new_text_only(text);
-        request.languages = vec![self
-            .language
-            .clone()
-            .or_else(|| requested_language.map(ToOwned::to_owned))];
+        request.languages = vec![self.language.clone()];
         request.durations = vec![self.duration];
         request.speeds = vec![self.speed];
-        if let Some(prompt) = self.prepared_prompt.get() {
-            request.voice_clone_prompts = vec![Some(prompt.clone())];
-        } else {
-            request.ref_audios = vec![self.reference_audio.clone()];
-            request.ref_texts = vec![self.reference_text.clone()];
-        }
         request.instructs = vec![self.instruct.clone()];
         request.asr_model = self.asr_model.clone();
         request.generation_config = self.generation_config.clone();
         request
+    }
+
+    pub(crate) fn attach_reference(
+        &self,
+        request: &mut GenerationRequest,
+        ref_text: Option<String>,
+    ) {
+        let same_inputs = ref_text
+            .as_ref()
+            .is_none_or(|text| Some(text) == self.reference_text.as_ref())
+            && request.generation_config.preprocess_prompt
+                == self.generation_config.preprocess_prompt
+            && (self.reference_text.is_some() || request.asr_model == self.asr_model);
+        if let Some(prompt) = self.prepared_prompt.get().filter(|_| same_inputs) {
+            request.voice_clone_prompts = vec![Some(prompt.clone())];
+        } else {
+            request.ref_audios = vec![self.reference_audio.clone()];
+            request.ref_texts = vec![ref_text.or_else(|| self.reference_text.clone())];
+        }
     }
 
     fn prepare_clone_prompt(&self, runtime: &PipelineSpeechRuntime) -> Result<(), ServerError> {
@@ -463,6 +486,9 @@ fn normalize_choice(
         })
         .transpose()
 }
+
+#[cfg(test)]
+mod prompt_tests;
 
 #[cfg(test)]
 mod tests {

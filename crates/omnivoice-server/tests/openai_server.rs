@@ -84,9 +84,8 @@ impl SpeechRuntime for RecordingRuntime {
     }
 }
 
-fn app_with_runtime() -> (axum::Router, RecordingRuntime) {
-    let runtime = RecordingRuntime::new();
-    let config = ServerConfig {
+fn test_config() -> ServerConfig {
+    ServerConfig {
         served_model_id: MODEL_ID.to_string(),
         api_key: API_KEY.to_string(),
         base_path: String::new(),
@@ -94,9 +93,11 @@ fn app_with_runtime() -> (axum::Router, RecordingRuntime) {
         max_concurrent_requests: 1,
         mp3_bitrate_kbps: 128,
         request_timeout: Duration::from_secs(30),
-    };
-    let app = build_router(AppState::new(runtime.clone(), config));
-    (app, runtime)
+    }
+}
+
+fn app_with_runtime() -> (axum::Router, RecordingRuntime) {
+    app_with_config(test_config())
 }
 
 fn app_with_config(config: ServerConfig) -> (axum::Router, RecordingRuntime) {
@@ -105,7 +106,6 @@ fn app_with_config(config: ServerConfig) -> (axum::Router, RecordingRuntime) {
     (app, runtime)
 }
 
-/// A server that was started with a voice config: `alice`, the default, and `bob`.
 fn app_with_voices() -> (axum::Router, RecordingRuntime) {
     let catalog = VoiceCatalog::from_toml(
         r#"
@@ -126,21 +126,18 @@ fn app_with_voices() -> (axum::Router, RecordingRuntime) {
             instruct = "male, low pitch"
             seed = 7
             response_format = "pcm"
+
+            [[voice.123]]
+            seed = 123
+
+            [[voice.null]]
+            seed = 99
         "#,
         Path::new("."),
     )
     .unwrap();
     let runtime = RecordingRuntime::new();
-    let config = ServerConfig {
-        served_model_id: MODEL_ID.to_string(),
-        api_key: API_KEY.to_string(),
-        base_path: String::new(),
-        max_body_bytes: 5 * 1024 * 1024,
-        max_concurrent_requests: 1,
-        mp3_bitrate_kbps: 128,
-        request_timeout: Duration::from_secs(30),
-    };
-    let state = AppState::new(runtime.clone(), config).with_voices(Arc::new(catalog));
+    let state = AppState::new(runtime.clone(), test_config()).with_voices(Arc::new(catalog));
     (build_router(state), runtime)
 }
 
@@ -759,25 +756,37 @@ async fn a_named_voice_applies_its_preset() {
     }
 }
 
-#[tokio::test]
-async fn a_named_voice_applies_to_multipart_requests() {
-    let (app, runtime) = app_with_voices();
+async fn speak_multipart(app: axum::Router, voice: &str) -> axum::response::Response {
     let boundary = "omnivoice-boundary";
     let body = multipart_body(
         boundary,
-        &[("model", MODEL_ID), ("input", "hello"), ("voice", "bob")],
+        &[("model", MODEL_ID), ("input", "hello"), ("voice", voice)],
         None,
     );
-    let response = app
-        .oneshot(auth_request_with_content_type(
-            "POST",
-            "/v1/audio/speech",
-            &format!("multipart/form-data; boundary={boundary}"),
-            Body::from(body),
-        ))
-        .await
-        .unwrap();
+    app.oneshot(auth_request_with_content_type(
+        "POST",
+        "/v1/audio/speech",
+        &format!("multipart/form-data; boundary={boundary}"),
+        Body::from(body),
+    ))
+    .await
+    .unwrap()
+}
 
+#[tokio::test]
+async fn multipart_preserves_literal_names_and_accepts_custom_voice_objects() {
+    for (voice, seed) in [("123", 123), ("null", 99), (r#"{"id":"bob"}"#, 7)] {
+        let (app, runtime) = app_with_voices();
+        let response = speak_multipart(app, voice).await;
+        assert_eq!(response.status(), StatusCode::OK, "{voice}");
+        assert_eq!(runtime.last_seed(), Some(seed), "{voice}");
+    }
+}
+
+#[tokio::test]
+async fn a_named_voice_applies_to_multipart_requests() {
+    let (app, runtime) = app_with_voices();
+    let response = speak_multipart(app, "bob").await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         response.headers().get("content-type").unwrap(),
@@ -838,17 +847,25 @@ async fn an_unknown_voice_is_refused_and_the_known_ones_are_named() {
 
 #[tokio::test]
 async fn without_a_voice_the_language_or_the_default_decides() {
-    for (fields, instruct) in [
-        (json!({}), "female, british accent"),
-        (json!({ "voice": "" }), "female, british accent"),
-        (json!({ "voice": null }), "female, british accent"),
-        (json!({ "language": "de-DE" }), "male, low pitch"),
+    for (fields, instruct, language) in [
+        (json!({}), "female, british accent", "en"),
+        (json!({ "voice": "" }), "female, british accent", "en"),
+        (json!({ "voice": null }), "female, british accent", "en"),
+        (json!({ "instruct": "  " }), "female, british accent", "en"),
+        (json!({ "language": "de-DE" }), "male, low pitch", "de"),
     ] {
         let (app, runtime) = app_with_voices();
         assert_eq!(speak(app, fields.clone()).await.status(), StatusCode::OK);
+        let requests = runtime.requests();
         assert_eq!(
-            runtime.requests()[0].instructs,
-            [Some(instruct.to_string())],
+            requests[0].instructs[0].as_deref(),
+            Some(instruct),
+            "{fields}"
+        );
+        assert_eq!(
+            omnivoice_infer::frontend::resolve_language(requests[0].languages[0].as_deref())
+                .as_deref(),
+            Some(language),
             "{fields}"
         );
     }
@@ -876,5 +893,17 @@ async fn a_request_that_describes_its_own_speaker_uses_no_preset() {
     let requests = runtime.requests();
     assert_eq!(requests[0].instructs, [Some("male, elderly".to_string())]);
     assert_eq!(requests[0].languages, [None]);
+    assert_eq!(runtime.last_seed(), None);
+}
+
+#[tokio::test]
+async fn blank_instruct_does_not_hide_openai_instructions() {
+    let (app, runtime) = app_with_voices();
+    let response = speak(app, json!({ "instruct": "  ", "instructions": "whisper" })).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        runtime.requests()[0].instructs[0].as_deref(),
+        Some("whisper")
+    );
     assert_eq!(runtime.last_seed(), None);
 }
