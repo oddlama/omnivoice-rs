@@ -43,6 +43,8 @@ cargo run -p omnivoice-cli -- infer `
 ### 2. Voice Clone
 
 Reference audio plus reference text, or reference audio with ASR fallback when `--ref-text` is omitted.
+Whisper detects the reference's language; pass `--asr-language <code>` (for example `hi`) to name it when
+detection picks the wrong one.
 
 ```powershell
 cargo run -p omnivoice-cli -- infer `
@@ -190,6 +192,7 @@ Optional request extensions accepted by this server:
 - `ref_audio` as a base64 data URI
 - `instruct`
 - `asr_model`
+- `asr_language`
 - `seed`
 - `num_step`
 - `guidance_scale`
@@ -222,7 +225,8 @@ curl http://127.0.0.1:8000/v1/audio/speech \
 ```
 
 - `voice` is the preset's name, or an object with the name as its `id`, as OpenAI clients send for custom voices. Multipart names such as `123` and `null` are literal strings.
-- Fields the request sets itself (`speed`, `language`, `instruct`, `seed`, `num_step`, `response_format` ...) replace those of the preset. Changing `ref_text`, `preprocess_prompt`, or the `asr_model` used for automatic transcription rebuilds the clone prompt for that request only.
+- Fields the request sets itself (`speed`, `language`, `instruct`, `seed`, `num_step`, `response_format` ...) replace those of the preset. Changing `ref_text` or `preprocess_prompt` rebuilds the clone prompt for that request only.
+- When the reference has no transcript, changing `asr_model` or providing `asr_language` also rebuilds the prompt. `asr_language` tells Whisper which language the reference speaker used; `language` controls the generated speech.
 - A name that is not configured is refused with HTTP 422. The error names the configured voices, and its `param` is `voice`.
 - A request without a `voice` uses the first preset that advertises its `language`, else `default_voice`. If the advertised tag (e.g. `de-DE`) isn't a model language, the preset's generation language (e.g. `de`) is retained.
 - A request that describes its own speaker uses no preset: one with `ref_audio`, whatever its `voice` says, or one with nonblank `instruct` (or `instructions`) but no `voice`.

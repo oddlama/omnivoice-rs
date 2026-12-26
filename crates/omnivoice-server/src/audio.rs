@@ -174,6 +174,8 @@ fn parse_speech_request(
     if let Some(asr_model) = parse_optional_string(&request.extra, "asr_model")? {
         generation_request.asr_model = Some(asr_model);
     }
+    generation_request.asr_language = parse_optional_string(&request.extra, "asr_language")?
+        .filter(|value| !value.trim().is_empty());
     if let Some(instruct) = instruct {
         generation_request.instructs = vec![Some(instruct)];
     }

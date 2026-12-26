@@ -395,7 +395,8 @@ impl VoicePreset {
             .is_none_or(|text| Some(text) == self.reference_text.as_ref())
             && request.generation_config.preprocess_prompt
                 == self.generation_config.preprocess_prompt
-            && (self.reference_text.is_some() || request.asr_model == self.asr_model);
+            && (self.reference_text.is_some()
+                || (request.asr_model == self.asr_model && request.asr_language.is_none()));
         if let Some(prompt) = self.prepared_prompt.get().filter(|_| same_inputs) {
             request.voice_clone_prompts = vec![Some(prompt.clone())];
         } else {

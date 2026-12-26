@@ -21,7 +21,9 @@ env:
 jobs:
   macos-arm64:
     name: macOS arm64 (Metal)
-    runs-on: macos-14
+    runs-on: macos-15
+    env:
+      RUSTFLAGS: ""
 
     steps:
       - name: Clone
@@ -61,6 +63,8 @@ jobs:
   macos-x64:
     name: macOS x64 (Metal)
     runs-on: macos-15-intel
+    env:
+      RUSTFLAGS: ""
 
     steps:
       - name: Clone
@@ -99,7 +103,9 @@ jobs:
 
   macos-universal-cpu:
     name: macOS universal (CPU)
-    runs-on: macos-14
+    runs-on: macos-15
+    env:
+      RUSTFLAGS: ""
 
     steps:
       - name: Clone
@@ -186,11 +192,67 @@ jobs:
           path: omnivoice-${{ steps.tag.outputs.name }}-bin-ubuntu-x64.tar.gz
           name: omnivoice-bin-ubuntu-x64.tar.gz
 
+  ubuntu-vulkan:
+    name: Ubuntu x64 (Vulkan)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Clone
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Vulkan shader compiler
+        run: |
+          # Ubuntu's glslc predates GL_EXT_integer_dot_product, which Candle's
+          # Q8K kernels require. Install the LunarG shaderc package instead.
+          curl -fsSL https://packages.lunarg.com/lunarg-signing-key-pub.asc \
+            | sudo tee /etc/apt/trusted.gpg.d/lunarg.asc >/dev/null
+          echo "deb https://packages.lunarg.com/vulkan/1.4.313 noble main" \
+            | sudo tee /etc/apt/sources.list.d/lunarg-vulkan.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shaderc
+          glslc --version
+
+      - name: Build release binaries
+        run: cargo build --locked --release --features vulkan -p omnivoice-cli -p omnivoice-server
+
+      - name: Determine tag name
+        id: tag
+        uses: ./.github/actions/get-tag-name
+
+      - name: Pack artifacts
+        shell: bash
+        run: |
+          ROOT_DIR="$RUNNER_TEMP/${{ env.RELEASE_STAGING_PREFIX }}-${{ steps.tag.outputs.name }}"
+          mkdir -p "$ROOT_DIR"
+          cp target/release/omnivoice-cli "$ROOT_DIR/"
+          cp target/release/omnivoice-server "$ROOT_DIR/"
+          cp LICENSE THIRD_PARTY_LICENSES.md README.md "$ROOT_DIR/"
+          tar -czvf omnivoice-${{ steps.tag.outputs.name }}-bin-ubuntu-vulkan-x64.tar.gz -C "$RUNNER_TEMP" "${{ env.RELEASE_STAGING_PREFIX }}-${{ steps.tag.outputs.name }}"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          path: omnivoice-${{ steps.tag.outputs.name }}-bin-ubuntu-vulkan-x64.tar.gz
+          name: omnivoice-bin-ubuntu-vulkan-x64.tar.gz
+
   ubuntu-cuda:
     name: Ubuntu x64 (CUDA 12.6)
     runs-on: ubuntu-24.04
     env:
-      CUDA_COMPUTE_CAP: "86"
+      # Build sm_75 cubins plus compute_75 PTX. The cubin runs on Turing
+      # (sm_75); newer GPUs (sm_80/86/89/90/100/120) JIT the PTX at load time,
+      # so one binary covers RTX 20xx/16xx, 30xx, 40xx, 50xx, A100 and H100.
+      # BF16 kernels require sm_80+, so CUDA releases use F16 (the default)
+      # or F32; Pascal (sm_61) is not supported by the candle kernels.
+      CUDA_COMPUTE_CAP: "75"
 
     steps:
       - name: Clone
@@ -231,14 +293,20 @@ jobs:
         run: |
           DLL_ROOT="$RUNNER_TEMP/cuda-12.6-runtime"
           mkdir -p "$DLL_ROOT"
-          cp /usr/local/cuda-12.6/targets/x86_64-linux/lib/libcudart.so* "$DLL_ROOT/" || true
-          cp /usr/local/cuda-12.6/targets/x86_64-linux/lib/libcublas.so* "$DLL_ROOT/" || true
-          cp /usr/local/cuda-12.6/targets/x86_64-linux/lib/libcublasLt.so* "$DLL_ROOT/" || true
-          cp /usr/local/cuda-12.6/targets/x86_64-linux/lib/libcurand.so* "$DLL_ROOT/" || true
-          cp /usr/local/cuda-12.6/targets/x86_64-linux/lib/libnvrtc.so* "$DLL_ROOT/" || true
-          cp /usr/local/cuda-12.6/nvvm/lib64/libnvvm.so* "$DLL_ROOT/" || true
-          if ! compgen -G "$DLL_ROOT/*" > /dev/null; then
-            echo "No CUDA runtime shared libraries were collected" >&2
+          CUDA_LIB="/usr/local/cuda-12.6/targets/x86_64-linux/lib"
+          # Only the user-space libs the binaries load. cublas needs cublasLt;
+          # nvrtc/nvvm are not imported at runtime. Copy the SONAME symlink
+          # targets once (-L) instead of staging libfoo.so, libfoo.so.12 and
+          # libfoo.so.12.6.x as three full copies.
+          for so in libcudart.so.12 libcublas.so.12 libcublasLt.so.12 libcurand.so.10; do
+            if [[ ! -e "$CUDA_LIB/$so" ]]; then
+              echo "missing $CUDA_LIB/$so" >&2
+              exit 1
+            fi
+            cp -Lv "$CUDA_LIB/$so" "$DLL_ROOT/"
+          done
+          if [[ $(find "$DLL_ROOT" -maxdepth 1 -type f | wc -l) -ne 4 ]]; then
+            echo "expected 4 CUDA runtime libraries in $DLL_ROOT" >&2
             exit 1
           fi
           tar -czvf cudart-omnivoice-${{ steps.tag.outputs.name }}-bin-ubuntu-cuda-12.6-x64.tar.gz -C "$DLL_ROOT" .
@@ -299,11 +367,72 @@ jobs:
           path: omnivoice-${{ steps.tag.outputs.name }}-bin-win-cpu-x64.zip
           name: omnivoice-bin-win-cpu-x64.zip
 
+  windows-vulkan:
+    name: Windows x64 (Vulkan)
+    runs-on: windows-2022
+
+    steps:
+      - name: Clone
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Vulkan SDK
+        shell: pwsh
+        run: |
+          choco install vulkan-sdk --version=1.4.363.1 --no-progress -y
+          $sdk = Get-ChildItem 'C:\VulkanSDK' -Directory | Sort-Object Name -Descending | Select-Object -First 1
+          if (-not $sdk -or -not (Test-Path (Join-Path $sdk.FullName 'Bin\glslc.exe'))) {
+            throw 'Vulkan SDK installation is missing Bin\glslc.exe'
+          }
+          "VULKAN_SDK=$($sdk.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Join-Path $sdk.FullName 'Bin' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & (Join-Path $sdk.FullName 'Bin\glslc.exe') --version
+
+      - name: Build release binaries
+        shell: pwsh
+        run: cargo build --locked --release --features vulkan -p omnivoice-cli -p omnivoice-server
+
+      - name: Determine tag name
+        id: tag
+        uses: ./.github/actions/get-tag-name
+
+      - name: Pack artifacts
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP "${{ env.RELEASE_STAGING_PREFIX }}-${{ steps.tag.outputs.name }}"
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          Copy-Item target\release\omnivoice-cli.exe $root
+          Copy-Item target\release\omnivoice-server.exe $root
+          Copy-Item LICENSE $root
+          Copy-Item THIRD_PARTY_LICENSES.md $root
+          Copy-Item README.md $root
+          Push-Location $env:RUNNER_TEMP
+          7z a -snl "$env:GITHUB_WORKSPACE\omnivoice-${{ steps.tag.outputs.name }}-bin-win-vulkan-x64.zip" "${{ env.RELEASE_STAGING_PREFIX }}-${{ steps.tag.outputs.name }}"
+          Pop-Location
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          path: omnivoice-${{ steps.tag.outputs.name }}-bin-win-vulkan-x64.zip
+          name: omnivoice-bin-win-vulkan-x64.zip
+
   windows-cuda:
     name: Windows x64 (CUDA 12.6)
     runs-on: windows-2022
     env:
-      CUDA_COMPUTE_CAP: "86"
+      # Build sm_75 cubins plus compute_75 PTX. The cubin runs on Turing
+      # (sm_75); newer GPUs (sm_80/86/89/90/100/120) JIT the PTX at load time,
+      # so one binary covers RTX 20xx/16xx, 30xx, 40xx, 50xx, A100 and H100.
+      # BF16 kernels require sm_80+, so CUDA releases use F16 (the default)
+      # or F32; Pascal (sm_61) is not supported by the candle kernels.
+      CUDA_COMPUTE_CAP: "75"
 
     steps:
       - name: Clone
@@ -358,11 +487,7 @@ jobs:
             "cudart64_*.dll",
             "cublas64_*.dll",
             "cublasLt64_*.dll",
-            "curand64_*.dll",
-            "nvrtc64_*.dll",
-            "nvrtc-builtins64_*.dll",
-            "nvvm64_*.dll",
-            "culibos*.dll"
+            "curand64_*.dll"
           )
           foreach ($pattern in $patterns) {
             Get-ChildItem (Join-Path $env:CUDA_PATH "bin") -Filter $pattern -ErrorAction SilentlyContinue | Copy-Item -Destination $dllRoot -Force
@@ -395,8 +520,10 @@ jobs:
       - macos-x64
       - macos-universal-cpu
       - ubuntu-cpu
+      - ubuntu-vulkan
       - ubuntu-cuda
       - windows-cpu
+      - windows-vulkan
       - windows-cuda
 
     steps:
@@ -443,11 +570,13 @@ jobs:
 
             **Linux:**
             - [Ubuntu x64 (CPU)](https://github.com/${{ github.repository }}/releases/download/${{ steps.tag.outputs.name }}/omnivoice-${{ steps.tag.outputs.name }}-bin-ubuntu-x64.tar.gz)
+            - [Ubuntu x64 (Vulkan)](https://github.com/${{ github.repository }}/releases/download/${{ steps.tag.outputs.name }}/omnivoice-${{ steps.tag.outputs.name }}-bin-ubuntu-vulkan-x64.tar.gz)
             - [Ubuntu x64 (CUDA 12.6)](https://github.com/${{ github.repository }}/releases/download/${{ steps.tag.outputs.name }}/omnivoice-${{ steps.tag.outputs.name }}-bin-ubuntu-cuda-12.6-x64.tar.gz)
             - [Ubuntu x64 (CUDA 12.6 runtime libs)](https://github.com/${{ github.repository }}/releases/download/${{ steps.tag.outputs.name }}/cudart-omnivoice-${{ steps.tag.outputs.name }}-bin-ubuntu-cuda-12.6-x64.tar.gz)
 
             **Windows:**
             - [Windows x64 (CPU)](https://github.com/${{ github.repository }}/releases/download/${{ steps.tag.outputs.name }}/omnivoice-${{ steps.tag.outputs.name }}-bin-win-cpu-x64.zip)
+            - [Windows x64 (Vulkan)](https://github.com/${{ github.repository }}/releases/download/${{ steps.tag.outputs.name }}/omnivoice-${{ steps.tag.outputs.name }}-bin-win-vulkan-x64.zip)
             - [Windows x64 (CUDA 12.6)](https://github.com/${{ github.repository }}/releases/download/${{ steps.tag.outputs.name }}/omnivoice-${{ steps.tag.outputs.name }}-bin-win-cuda-12.6-x64.zip)
             - [Windows x64 (CUDA 12.6 DLLs)](https://github.com/${{ github.repository }}/releases/download/${{ steps.tag.outputs.name }}/cudart-omnivoice-${{ steps.tag.outputs.name }}-bin-win-cuda-12.6-x64.zip)
 

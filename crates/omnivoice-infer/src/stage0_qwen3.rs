@@ -3,9 +3,9 @@ use std::{
     sync::Arc,
 };
 
-use candle_core::{DType, Module, Tensor};
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-flash-attn")]
 use candle_core::IndexOp;
+use candle_core::{DType, Module, Tensor};
 use candle_nn::{Activation, Embedding, VarBuilder};
 use candle_transformers::models::with_tracing::{linear_b, Linear, RmsNorm};
 
@@ -209,8 +209,7 @@ impl Stage0Qwen3Attention {
 
         let (q, k) = self.rotary_emb.apply(&q, &k, 0)?;
         let scale_f32 = 1.0f32 / (self.head_dim as f32).sqrt();
-        let context =
-            self.attention_context(q, k, v, attention_mask, flash_seqlens, scale_f32)?;
+        let context = self.attention_context(q, k, v, attention_mask, flash_seqlens, scale_f32)?;
         Ok(context
             .transpose(1, 2)?
             .contiguous()?
@@ -227,14 +226,13 @@ impl Stage0Qwen3Attention {
         flash_seqlens: Option<&[usize]>,
         scale_f32: f32,
     ) -> Result<Tensor> {
-        #[cfg(feature = "cuda")]
+        #[cfg(feature = "cuda-flash-attn")]
         {
             // Flash-Attention v2 (GQA) for half-precision CUDA. Apply per-row on
             // the unpadded prefix so CFG padding never enters the softmax.
             if matches!(q.dtype(), DType::F16 | DType::BF16) && q.device().is_cuda() {
                 if let Some(seqlens) = flash_seqlens {
-                    if let Some(ctx) =
-                        try_flash_attention_per_row(&q, &k, &v, seqlens, scale_f32)?
+                    if let Some(ctx) = try_flash_attention_per_row(&q, &k, &v, seqlens, scale_f32)?
                     {
                         return Ok(ctx);
                     }
@@ -390,7 +388,7 @@ fn apply_hf_compatible_rms_norm(norm: &RmsNorm, xs: &Tensor) -> Result<Tensor> {
 ///
 /// Prefer one batched `flash_attn` when there is no pad. With CFG padding, run
 /// one flash call per row on the active prefix only (no host-side varlen pack).
-#[cfg(feature = "cuda")]
+#[cfg(feature = "cuda-flash-attn")]
 fn try_flash_attention_per_row(
     q: &Tensor,
     k: &Tensor,
@@ -441,8 +439,8 @@ fn try_flash_attention_per_row(
             .i((batch_index..batch_index + 1, .., 0..active, ..))?
             .transpose(1, 2)?
             .contiguous()?;
-        let ctx = candle_flash_attn::flash_attn(&q_row, &k_row, &v_row, scale, false)?
-            .transpose(1, 2)?;
+        let ctx =
+            candle_flash_attn::flash_attn(&q_row, &k_row, &v_row, scale, false)?.transpose(1, 2)?;
         let ctx = if active < seq_len {
             let v_pad = v.i((batch_index..batch_index + 1, .., active..seq_len, ..))?;
             let v_pad = if repeats > 1 {
@@ -459,7 +457,7 @@ fn try_flash_attention_per_row(
     Ok(Some(Tensor::cat(&row_outs, 0)?))
 }
 
-#[cfg(not(feature = "cuda"))]
+#[cfg(not(feature = "cuda-flash-attn"))]
 #[allow(dead_code)]
 fn try_flash_attention_per_row(
     _q: &Tensor,

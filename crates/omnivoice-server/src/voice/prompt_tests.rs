@@ -69,6 +69,27 @@ async fn clone_overrides_bypass_but_do_not_replace_the_cache() -> Result<(), Box
 }
 
 #[tokio::test]
+async fn changing_asr_language_invalidates_an_automatic_transcript() -> Result<(), Box<dyn Error>> {
+    let state = prepared_voice(None)?;
+    let request = parse(&state, json!({"asr_language": "hi"})).await?;
+    assert_eq!(request.asr_language.as_deref(), Some("hi"));
+    assert!(request.voice_clone_prompts[0].is_none());
+    assert!(request.ref_audios[0].is_some());
+    let cached = parse(&state, json!({"asr_language": " "})).await?;
+    assert!(cached.voice_clone_prompts[0].is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn asr_hints_keep_the_cache_for_explicit_transcripts() -> Result<(), Box<dyn Error>> {
+    let state = prepared_voice(Some("Original."))?;
+    let request = parse(&state, json!({"asr_language": "hi", "asr_model": "other"})).await?;
+    assert!(request.voice_clone_prompts[0].is_some());
+    assert!(request.ref_audios[0].is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn changing_asr_model_invalidates_an_automatic_transcript() -> Result<(), Box<dyn Error>> {
     let state = prepared_voice(None)?;
     let request = parse(&state, json!({"asr_model": "another-model"})).await?;

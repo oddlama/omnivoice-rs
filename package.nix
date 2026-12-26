@@ -58,7 +58,7 @@ rustPlatform.buildRustPackage {
   cargoLock = {
     lockFile = ./Cargo.lock;
     # All Candle crates share this Git source; one hash covers the workspace.
-    outputHashes."candle-core-0.1.0" = "sha256-S4ZX4Uv0oksBSafBWo/M8oXrmM7ZlXpP7ct/YA+Bxdk=";
+    outputHashes."candle-core-0.1.0" = "sha256-Lq9aoWz6F3cWkDhHAX/vFtS+3QQbRT5pvaoRpiem614=";
   };
 
   nativeBuildInputs = [
@@ -82,15 +82,18 @@ rustPlatform.buildRustPackage {
     ]
   );
 
-  buildFeatures = lib.optionals cudaSupport [ "cuda" ];
+  # Upstream's portable CUDA builds omit FlashAttention. Keep it for our Ampere build.
+  buildFeatures = lib.optionals cudaSupport [
+    "cuda"
+    "omnivoice-infer/cuda-flash-attn"
+  ];
 
   # Integration tests require network access (Hugging Face Hub) and model
   # weights that are not available inside the Nix build sandbox.
   doCheck = false;
 
   env = {
-    # Override upstream's target-cpu=native: Nix outputs must not depend on
-    # the build host's CPU.
+    # Keep package and flake checks on the same portable CPU baseline.
     RUSTFLAGS = "-C force-frame-pointers=yes";
   }
   // lib.optionalAttrs cudaSupport {

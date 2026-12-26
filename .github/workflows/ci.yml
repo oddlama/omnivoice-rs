@@ -33,12 +33,48 @@ jobs:
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+  linux-vulkan:
+    name: Linux Vulkan Build
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Vulkan shader compiler
+        run: |
+          # Ubuntu's glslc predates GL_EXT_integer_dot_product, which Candle's
+          # Q8K kernels require. Install the LunarG shaderc package instead.
+          curl -fsSL https://packages.lunarg.com/lunarg-signing-key-pub.asc \
+            | sudo tee /etc/apt/trusted.gpg.d/lunarg.asc >/dev/null
+          echo "deb https://packages.lunarg.com/vulkan/1.4.313 noble main" \
+            | sudo tee /etc/apt/sources.list.d/lunarg-vulkan.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shaderc
+          glslc --version
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Vulkan binaries
+        run: cargo build --locked --workspace --features omnivoice-cli/vulkan,omnivoice-server/vulkan
+
   macos-metal:
     name: macOS Metal
     runs-on: macos-15
     env:
       OMNIVOICE_ROOT: ${{ github.workspace }}
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      # .cargo/config.toml sets target-cpu=native; on Apple Silicon runners
+      # that baseline breaks ring 0.17.14's aarch64-darwin feature assertions.
+      RUSTFLAGS: ""
+      # Metal's fast-math shaders diverge from the F32 oracle enough to flip
+      # stage0 argmax/confidence ordering. Compile the parity suite with
+      # precise math.
+      CANDLE_METAL_ENABLE_FAST_MATH: "0"
 
     steps:
       - name: Checkout
@@ -235,8 +271,26 @@ jobs:
       - name: Run clippy (metal)
         run: cargo clippy --workspace --all-targets --features metal -- -D warnings
 
+      - name: Check metal stage0 parity
+        continue-on-error: true
+        run: |
+          cargo test -p omnivoice-infer --features metal \
+            --test phase7_stage0_parity_metal -- --test-threads=1 --nocapture
+
+      - name: Check metal stage1 parity
+        continue-on-error: true
+        run: |
+          cargo test -p omnivoice-infer --features metal \
+            --test phase5_stage1_decode_metal -- --test-threads=1 --nocapture
+
+      - name: Report metal stage1 tensor parity
+        continue-on-error: true
+        run: |
+          cargo test -p omnivoice-infer --features metal \
+            --test phase7_stage1_parity_metal -- --test-threads=1 --nocapture
+
       - name: Run omnivoice-infer tests (metal)
-        run: cargo test -p omnivoice-infer --features metal -- --test-threads=1
+        run: cargo test -p omnivoice-infer --features metal --no-fail-fast -- --test-threads=1
 
       - name: Run omnivoice-cli tests (metal)
         run: cargo test -p omnivoice-cli --features metal -- --test-threads=1

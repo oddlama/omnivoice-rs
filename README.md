@@ -114,7 +114,7 @@ Full 15-scenario CUDA table and CPU folders are in the comparison index.
 | Backend | Status | Notes |
 |---------|:------:|-------|
 | CPU | ✅ | Full inference verified locally; useful for CPU-only runs and debugging |
-| CUDA (NVIDIA) | ✅ | Full inference verified and primary acceleration path |
+| CUDA (NVIDIA) | ✅ | Full inference verified and primary acceleration path; release binaries target sm_75+ (Turing/RTX 20xx and newer) with F16/F32 (BF16 kernels need sm_80+) |
 | Metal (Apple) | ✅ | GPU backend for macOS; implemented and mirrored in tests |
 
 ## 🛠️ Installation & Setup
@@ -123,7 +123,7 @@ Full 15-scenario CUDA table and CPU folders are in the comparison index.
 
 - Rust toolchain
 - CPU-only inference works; GPU acceleration is optional
-- For CUDA: NVIDIA GPU and compatible driver/toolkit
+- For CUDA: NVIDIA GPU (Turing / RTX 20xx or newer, sm_75+) and compatible driver/toolkit; release builds include sm_75 cubins plus compute_75 PTX for newer architectures (F16/F32; BF16 kernels require sm_80+). Optional `--features cuda-flash-attn` links `candle-flash-attn` for very long sequences (larger binary). GTX 10xx (Pascal, sm_61) is not supported by the candle CUDA kernels — use the Vulkan or CPU build instead.
 - For Metal: macOS with Metal support
 - Either a local OmniVoice bundle or network access to download models into the Hugging Face cache
 - Official upstream reference materials available locally
@@ -163,7 +163,7 @@ cargo test -p omnivoice-cli --features cuda --test phase10_cli_cuda -- --nocaptu
 ## 📖 How to Start Using
 
 1. Either pass `--model <local-path>` or let the CLI/server auto-resolve `k2-fsa/OmniVoice` from Hugging Face.
-2. If you omit `--asr-model`, Whisper defaults to `oxide-lab/whisper-large-v3-turbo-GGUF` and downloads the Candle-compatible `config.json`, `tokenizer.json`, and `whisper-large-v3-turbo-q4_0.gguf`.
+2. If you omit `--asr-model`, Whisper defaults to `oxide-lab/whisper-large-v3-turbo-GGUF` and downloads the Candle-compatible `config.json`, `tokenizer.json`, and `whisper-large-v3-turbo-q4_0.gguf`. A repo with `model.safetensors` and no GGUF (for example `openai/whisper-large-v3-turbo`) loads unquantized, as F32.
 3. Keep official upstream reference materials available locally for behavior verification.
 4. Run sequential GPU tests instead of launching everything at once.
 5. Use `omnivoice-cli infer` for end-to-end synthesis.

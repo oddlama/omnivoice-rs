@@ -8,15 +8,13 @@ use std::{
     },
 };
 
-use candle_core::{
-    quantized::QMatMul,
-    DType, Device, IndexOp, Module, Tensor,
-};
+use candle_core::{quantized::QMatMul, DType, Device, IndexOp, Module, Tensor};
 use candle_nn::{Embedding, Linear, VarBuilder};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use safetensors::SafeTensors;
 use serde::Deserialize;
 
+use crate::codec_layers::QuantizedEmbedding;
 use crate::{
     artifacts::{GeneratorArtifacts, GgufBundleArtifacts, RuntimeArtifacts},
     contracts::{
@@ -28,7 +26,6 @@ use crate::{
     stage0_qwen3::{Stage0ForwardPass, Stage0Qwen3Backbone, Stage0Qwen3Config},
     stage0_qwen3_quantized::{keep_quantized_matmul, Stage0Qwen3QuantizedBackbone},
 };
-use crate::codec_layers::QuantizedEmbedding;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct LocalQwen3Config {
@@ -369,12 +366,18 @@ impl Stage0BackboneKind {
         flash_seqlens: Option<&[usize]>,
     ) -> Result<Stage0ForwardPass> {
         match self {
-            Self::Dense(model) => {
-                model.forward_embeds_with_flash(input_embeds, attention_mask, capture_layers, flash_seqlens)
-            }
-            Self::Quantized(model) => {
-                model.forward_embeds_with_flash(input_embeds, attention_mask, capture_layers, flash_seqlens)
-            }
+            Self::Dense(model) => model.forward_embeds_with_flash(
+                input_embeds,
+                attention_mask,
+                capture_layers,
+                flash_seqlens,
+            ),
+            Self::Quantized(model) => model.forward_embeds_with_flash(
+                input_embeds,
+                attention_mask,
+                capture_layers,
+                flash_seqlens,
+            ),
         }
     }
 }
@@ -1056,8 +1059,7 @@ impl Stage0Model {
         cached_text_embeds: Option<&Tensor>,
         flash_seqlens: Option<&[usize]>,
     ) -> Result<Stage0ForwardOutputs> {
-        let inputs_embeds =
-            self.prepare_embed_inputs(input_ids, audio_mask, cached_text_embeds)?;
+        let inputs_embeds = self.prepare_embed_inputs(input_ids, audio_mask, cached_text_embeds)?;
         let backbone = self.backbone.forward_embeds_with_flash(
             &inputs_embeds,
             Some(attention_mask),
@@ -1365,7 +1367,9 @@ fn build_position_gumbel_bank(
     }
     let mut values = Vec::new();
     for step in 0..num_step {
-        let needs = schedules.iter().any(|s| s.get(step).copied().unwrap_or(0) > 0);
+        let needs = schedules
+            .iter()
+            .any(|s| s.get(step).copied().unwrap_or(0) > 0);
         if needs {
             for _ in 0..flat {
                 values.push(sample_gumbel(cpu_rng));
@@ -1580,6 +1584,18 @@ fn apply_step_updates_device(
     } else {
         selection_scores
     };
+    // Metal's flat arg-sort/scatter update path leaves audio-mask tokens in the
+    // result and drifts from the CUDA oracle. The update set is tiny
+    // (codebooks * target length), so rank it on the host for Metal.
+    if current_tokens.device().is_metal() {
+        return apply_step_updates_metal_host(
+            current_tokens,
+            predicted_tokens,
+            &selection_scores,
+            mask_id,
+            update_count,
+        );
+    }
     let available_mask = current_tokens.eq(mask_id)?;
     let neg_inf = Tensor::full(
         f32::NEG_INFINITY,
@@ -1609,6 +1625,53 @@ fn apply_step_updates_device(
     updated
         .reshape(current_tokens.shape().dims())
         .map_err(Into::into)
+}
+
+fn apply_step_updates_metal_host(
+    current_tokens: &Tensor,
+    predicted_tokens: &Tensor,
+    selection_scores: &Tensor,
+    mask_id: i64,
+    update_count: usize,
+) -> Result<Tensor> {
+    let shape = current_tokens.shape().clone();
+    let mut current = current_tokens
+        .to_device(&Device::Cpu)?
+        .to_dtype(DType::I64)?
+        .flatten_all()?
+        .to_vec1::<i64>()?;
+    let predicted = predicted_tokens
+        .to_device(&Device::Cpu)?
+        .to_dtype(DType::I64)?
+        .flatten_all()?
+        .to_vec1::<i64>()?;
+    let scores = selection_scores
+        .to_device(&Device::Cpu)?
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    if predicted.len() != current.len() || scores.len() != current.len() {
+        return Err(OmniVoiceError::InvalidData(
+            "Metal step update tensors have inconsistent element counts".to_string(),
+        ));
+    }
+
+    let mut candidates: Vec<(usize, f32)> = current
+        .iter()
+        .enumerate()
+        .filter(|(_, token)| **token == mask_id)
+        .map(|(index, _)| (index, scores[index]))
+        .collect();
+    candidates.sort_by(|left, right| {
+        right
+            .1
+            .total_cmp(&left.1)
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    for (index, _) in candidates.into_iter().take(update_count) {
+        current[index] = predicted[index];
+    }
+    Tensor::from_vec(current, shape, current_tokens.device()).map_err(Into::into)
 }
 
 fn tensor_parity_metric(actual: &[f32], expected: &[f32]) -> Result<Stage0ParityMetric> {
@@ -1770,7 +1833,10 @@ fn mmap_var_builder(
     Ok(unsafe { VarBuilder::from_mmaped_safetensors(&paths, dtype, device)? })
 }
 
-fn gguf_metadata_usize(content: &candle_core::quantized::gguf_file::Content, key: &str) -> Result<usize> {
+fn gguf_metadata_usize(
+    content: &candle_core::quantized::gguf_file::Content,
+    key: &str,
+) -> Result<usize> {
     match content.metadata.get(key) {
         Some(candle_core::quantized::gguf_file::Value::U8(v)) => Ok((*v).into()),
         Some(candle_core::quantized::gguf_file::Value::I8(v)) if *v >= 0 => Ok(*v as usize),
@@ -1778,14 +1844,15 @@ fn gguf_metadata_usize(content: &candle_core::quantized::gguf_file::Content, key
         Some(candle_core::quantized::gguf_file::Value::I16(v)) if *v >= 0 => Ok(*v as usize),
         Some(candle_core::quantized::gguf_file::Value::U32(v)) => Ok(*v as usize),
         Some(candle_core::quantized::gguf_file::Value::I32(v)) if *v >= 0 => Ok(*v as usize),
-        Some(candle_core::quantized::gguf_file::Value::U64(v)) => usize::try_from(*v).map_err(|_| {
-            OmniVoiceError::InvalidData(format!("GGUF metadata `{key}` exceeds usize"))
-        }),
-        Some(candle_core::quantized::gguf_file::Value::I64(v)) if *v >= 0 => {
+        Some(candle_core::quantized::gguf_file::Value::U64(v)) => {
             usize::try_from(*v).map_err(|_| {
                 OmniVoiceError::InvalidData(format!("GGUF metadata `{key}` exceeds usize"))
             })
         }
+        Some(candle_core::quantized::gguf_file::Value::I64(v)) if *v >= 0 => usize::try_from(*v)
+            .map_err(|_| {
+                OmniVoiceError::InvalidData(format!("GGUF metadata `{key}` exceeds usize"))
+            }),
         Some(other) => Err(OmniVoiceError::InvalidData(format!(
             "GGUF metadata `{key}` is not a non-negative integer: {other:?}"
         ))),
@@ -1795,7 +1862,10 @@ fn gguf_metadata_usize(content: &candle_core::quantized::gguf_file::Content, key
     }
 }
 
-fn gguf_metadata_f64(content: &candle_core::quantized::gguf_file::Content, key: &str) -> Result<f64> {
+fn gguf_metadata_f64(
+    content: &candle_core::quantized::gguf_file::Content,
+    key: &str,
+) -> Result<f64> {
     match content.metadata.get(key) {
         Some(candle_core::quantized::gguf_file::Value::F32(v)) => Ok((*v).into()),
         Some(candle_core::quantized::gguf_file::Value::F64(v)) => Ok(*v),
