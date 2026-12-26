@@ -66,7 +66,7 @@ hardware.nvidia.open = true; # or whatever the host needs
 
 `services.omnivoice.voices` mirrors the [voice preset TOML](./cli-and-server.md#voice-preset-toml): every attribute becomes one `[[voice.<name>]]` table, and the rendered catalog is passed as `--voices-config`. Unknown attributes are written to the file verbatim, so fields added upstream can be used before the module knows about them; the server rejects genuinely unknown keys at startup.
 
-Presets are only used by the Wyoming endpoint, which is what `--voices-config` requires.
+Both endpoints use the presets: Wyoming advertises them, and requests to the HTTP endpoint name one as their `voice` ([Selecting a voice](./cli-and-server.md#selecting-a-voice)). They work without `wyoming.enable`.
 
 ```nix
 services.omnivoice = {

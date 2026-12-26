@@ -103,19 +103,16 @@ let
         audio_chunk_duration = mkNullOption float "Audio chunk duration in seconds.";
         audio_chunk_threshold = mkNullOption float "Audio chunk threshold in seconds.";
 
-        response_format =
-          mkNullOption
-            (types.enum [
-              "wav"
-              "pcm"
-              "mp3"
-            ])
-            "Response format, validated for parity with the OpenAI endpoint. Wyoming always transports PCM16.";
+        response_format = mkNullOption (types.enum [
+          "wav"
+          "pcm"
+          "mp3"
+        ]) "Response format of HTTP requests that set none. Wyoming always transports PCM16.";
 
         stream_format = mkNullOption (types.enum [
           "audio"
           "sse"
-        ]) "Stream format, validated for parity with the OpenAI endpoint. Wyoming always transports PCM16.";
+        ]) "Stream format of HTTP requests that set none. Wyoming always transports PCM16.";
       };
     };
 
@@ -186,11 +183,11 @@ let
       "--wyoming-host"
       cfg.wyoming.host
     ]
-    ++ optionals (voicesFile != null) [
-      "--voices-config"
-      "${voicesFile}"
-    ]
   )
+  ++ optionals (voicesFile != null) [
+    "--voices-config"
+    "${voicesFile}"
+  ]
   ++ cfg.extraArgs;
 
   serverCommand = "${lib.getExe' cfg.package "omnivoice-server"} ${lib.escapeShellArgs serverArgs}";
@@ -470,8 +467,9 @@ in
         }
       '';
       description = ''
-        Voice presets advertised over Wyoming, rendered into the `--voices-config`
-        TOML catalog. Each attribute becomes one `[[voice.<name>]]` table, and
+        Voice presets of both endpoints, rendered into the `--voices-config` TOML
+        catalog. HTTP requests name one as their `voice`, and Wyoming advertises
+        them. Each attribute becomes one `[[voice.<name>]]` table, and
         unknown attributes are passed through to the file verbatim.
 
         Home Assistant transports only voice, language and speaker selections, so
@@ -479,8 +477,8 @@ in
         Reference audio is decoded at startup and clone prompts are prepared once,
         which makes startup slower but every request faster.
 
-        Requires {option}`services.omnivoice.wyoming.enable`; with no voices
-        configured the server advertises a single automatic `default` voice.
+        With no voices configured the HTTP endpoint ignores the requested voice
+        and Wyoming advertises a single automatic `default` voice.
       '';
     };
 
@@ -504,14 +502,6 @@ in
           services.omnivoice: the server refuses to start without an API key.
           Set services.omnivoice.apiKeyFile, or provide OMNIVOICE_API_KEY through
           services.omnivoice.environmentFile.
-        '';
-      }
-      {
-        assertion = (cfg.voices == { } && cfg.voicesConfigFile == null) || cfg.wyoming.enable;
-        message = ''
-          services.omnivoice: voice presets are only used by the Wyoming endpoint
-          (`--voices-config` requires `--wyoming-port`). Set
-          services.omnivoice.wyoming.enable = true.
         '';
       }
       {

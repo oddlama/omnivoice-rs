@@ -208,7 +208,28 @@ Multipart notes:
 
 - `ref_audio` is accepted as an uploaded audio file and decoded through the existing OmniVoice audio loader
 - JSON requests remain backward-compatible and still accept `ref_audio` as a base64 data URI
-- `voice` is accepted for OpenAI-shape compatibility but does not currently select a server-side voice catalog
+
+### Selecting a voice
+
+Start the server with `--voices-config` to let requests name a [voice preset](#voice-preset-toml) as their `voice`:
+
+```bash
+curl http://127.0.0.1:8000/v1/audio/speech \
+  -H "Authorization: Bearer local-dev-token" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "default", "input": "hello", "voice": "alice"}' \
+  -o hello.wav
+```
+
+- `voice` is the preset's name, or an object with the name as its `id`, as OpenAI clients send for custom voices. Multipart names such as `123` and `null` are literal strings.
+- Fields the request sets itself (`speed`, `language`, `instruct`, `seed`, `num_step`, `response_format` ...) replace those of the preset. Changing `ref_text`, `preprocess_prompt`, or the `asr_model` used for automatic transcription rebuilds the clone prompt for that request only.
+- A name that is not configured is refused with HTTP 422. The error names the configured voices, and its `param` is `voice`.
+- A request without a `voice` uses the first preset that advertises its `language`, else `default_voice`. If the advertised tag (e.g. `de-DE`) isn't a model language, the preset's generation language (e.g. `de`) is retained.
+- A request that describes its own speaker uses no preset: one with `ref_audio`, whatever its `voice` says, or one with nonblank `instruct` (or `instructions`) but no `voice`.
+
+For the same speaker in every request, give the preset a `reference`. `instruct` alone describes a kind of voice, and each request may get another speaker that fits it.
+
+Without `--voices-config`, `voice` is accepted for compatibility with OpenAI clients and ignored: the model picks a voice, another one for each request.
 
 Example request:
 
@@ -261,7 +282,7 @@ On NixOS, `services.omnivoice.wyoming` and `services.omnivoice.voices` configure
 
 `--wyoming-host` may be used when Wyoming should bind a different interface. It defaults to the value of `--host`. Wyoming does not define authentication, so expose its port only to trusted networks.
 
-If `--voices-config` is omitted, Wyoming advertises a single `default` auto voice. With a config, all configured presets are advertised to Home Assistant.
+If `--voices-config` is omitted, Wyoming advertises a single `default` auto voice. With a config, all configured presets are advertised to Home Assistant. The option works without Wyoming too: the same presets are the voices of the OpenAI endpoint ([Selecting a voice](#selecting-a-voice)).
 
 ### Voice Preset TOML
 
@@ -320,7 +341,7 @@ Per-voice fields:
 - `response_format`
 - `stream_format`
 
-`response_format` and `stream_format` are accepted and validated for configuration parity with the OpenAI request shape. Wyoming itself always transports mono PCM16 through `audio-start`, `audio-chunk`, and `audio-stop` events, so those two HTTP transport settings do not change Wyoming output.
+`response_format` and `stream_format` apply to requests of the OpenAI endpoint that do not set them. Wyoming itself always transports mono PCM16 through `audio-start`, `audio-chunk`, and `audio-stop` events, so those two HTTP transport settings do not change Wyoming output.
 
 Home Assistant's Wyoming integration transports voice, language, and optional speaker selections, but not arbitrary OmniVoice generation parameters. Define multiple named presets when settings such as speed or guidance should be selectable. After changing the TOML, restart `omnivoice-server` and reload the Wyoming integration so Home Assistant refreshes its advertised voices.
 

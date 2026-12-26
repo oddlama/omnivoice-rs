@@ -11,8 +11,8 @@ pub struct SpeechRequest {
     pub voice: Option<Value>,
     #[serde(default)]
     pub instructions: Option<String>,
-    #[serde(default = "default_response_format")]
-    pub response_format: String,
+    #[serde(default)]
+    pub response_format: Option<String>,
     #[serde(default)]
     pub speed: Option<f32>,
     #[serde(default)]
@@ -53,8 +53,4 @@ pub struct HealthResponse {
     pub status: String,
     pub service: &'static str,
     pub author: &'static str,
-}
-
-fn default_response_format() -> String {
-    "wav".to_string()
 }

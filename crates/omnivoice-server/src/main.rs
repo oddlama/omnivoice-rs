@@ -25,23 +25,34 @@ async fn main() -> Result<(), ServerError> {
     let config = ServerConfig::from_args(&args)?;
     let host = args.host.clone();
     let port = args.port;
-    let state = AppState::starting(config);
+    let voices = args
+        .voices_config
+        .as_deref()
+        .map(VoiceCatalog::from_path)
+        .transpose()?
+        .map(Arc::new);
+    let mut state = AppState::starting(config);
+    if let Some(voices) = &voices {
+        state = state.with_voices(Arc::clone(voices));
+    }
 
     let app = build_router(state.clone());
     let http_listener = TcpListener::bind((host.as_str(), port)).await?;
     let wyoming_listener = if let Some(wyoming_port) = args.wyoming_port {
         let wyoming_host = args.resolved_wyoming_host().to_string();
         let listener = TcpListener::bind((wyoming_host.as_str(), wyoming_port)).await?;
-        let catalog = match args.voices_config.as_deref() {
-            Some(path) => VoiceCatalog::from_path(path)?,
-            None => VoiceCatalog::built_in(),
-        };
-        Some((listener, wyoming_host, wyoming_port, Arc::new(catalog)))
+        let catalog = voices
+            .clone()
+            .unwrap_or_else(|| Arc::new(VoiceCatalog::built_in()));
+        Some((listener, wyoming_host, wyoming_port, catalog))
     } else {
         None
     };
 
-    info!("omnivoice-server OpenAI endpoint listening on http://{host}:{port}");
+    info!(
+        voices = voices.as_ref().map_or(0, |voices| voices.voices().count()),
+        "omnivoice-server OpenAI endpoint listening on http://{host}:{port}"
+    );
     if let Some((_, wyoming_host, wyoming_port, catalog)) = &wyoming_listener {
         info!(
             voices = catalog.voices().count(),
@@ -50,14 +61,11 @@ async fn main() -> Result<(), ServerError> {
     }
 
     let state_for_runtime = state.clone();
-    let catalog_for_runtime = wyoming_listener
-        .as_ref()
-        .map(|(_, _, _, catalog)| Arc::clone(catalog));
     tokio::task::spawn_blocking(move || {
         match PipelineSpeechRuntime::from_options(runtime_options) {
             Ok(runtime) => {
-                if let Some(catalog) = catalog_for_runtime {
-                    if let Err(error) = catalog.prepare_clone_prompts(&runtime) {
+                if let Some(voices) = voices {
+                    if let Err(error) = voices.prepare_clone_prompts(&runtime) {
                         state_for_runtime.mark_failed();
                         error!(
                             "omnivoice-server voice prompts failed to initialize: {:?}",

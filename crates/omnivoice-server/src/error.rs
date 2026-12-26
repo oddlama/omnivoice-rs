@@ -13,6 +13,7 @@ pub struct ServerError {
     status: StatusCode,
     error_type: &'static str,
     message: String,
+    param: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -68,7 +69,14 @@ impl ServerError {
             status,
             error_type,
             message: message.into(),
+            param: None,
         }
+    }
+
+    /// Names the request field the error is about, as OpenAI's errors do.
+    pub fn with_param(mut self, param: &'static str) -> Self {
+        self.param = Some(param);
+        self
     }
 }
 
@@ -86,7 +94,7 @@ impl IntoResponse for ServerError {
             error: ErrorBody {
                 message: &self.message,
                 error_type: self.error_type,
-                param: None,
+                param: self.param,
                 code: None,
             },
         };
